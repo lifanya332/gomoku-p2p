@@ -1,10 +1,14 @@
-
-
+/*
+    jogo local Gomoku
+    1: jogador X
+    2: jogador O
+    0: vazia
+*/
 #include <stdio.h>
 
 #define SIZE 15
 
-int board[SIZE][SIZE] = {0};
+int board[SIZE][SIZE] = {0}; // global para ser acessada como parâmetro por todas as funções
 
 // Affichage du plateau
 void displayBoard(void)
@@ -12,12 +16,12 @@ void displayBoard(void)
     printf("\n   ");
 
     for (int j = 0; j < SIZE; j++)
-        printf("%2d ", j);
+        printf("%2d ", j); // posições do tabuleiro colunas
 
     printf("\n");
 
     for (int i = 0; i < SIZE; i++) {
-        printf("%2d ", i);
+        printf("%2d ", i); // posições do tabuleiro linhas
 
         for (int j = 0; j < SIZE; j++) {
             if (board[i][j] == 0)
@@ -35,6 +39,7 @@ void displayBoard(void)
 // Verification d'un coup
 int isValid(int x, int y)
 {
+    // verificação dos && importa para se X for inválido nem verificar a posição board[x]
     return x >= 0 && x < SIZE
         && y >= 0 && y < SIZE
         && board[x][y] == 0;
@@ -44,16 +49,18 @@ int isValid(int x, int y)
 int checkWin(int x, int y, int player)
 {
     int directions[4][2] = {
-        {1, 0},
-        {0, 1},
-        {1, 1},
-        {1, -1}
+        {1, 0}, // vertical -> desce
+        {0, 1}, // horizontal -> anda colunas
+        {1, 1}, // diagonal direita
+        {1, -1} // diagonal esquerda
     };
 
-    for (int d = 0; d < 4; d++) {
+    for (int d = 0; d < 4; d++) { // vai verificar as 4 direções
         int count = 1;
 
-        for (int s = -1; s <= 1; s += 2) {
+        // 1°-1 roda para trás e 1 para frente (multiplicar por s inverte o sentido para olhar as duas direções)
+        // anda para frente e para trás em todas as 4 direções
+        for (int s = -1; s <= 1; s += 2) { 
             int nx = x + s * directions[d][0];
             int ny = y + s * directions[d][1];
 

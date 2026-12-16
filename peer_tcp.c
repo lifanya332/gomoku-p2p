@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/time.h>
 
 #define SIZE 15
 
@@ -81,7 +82,6 @@ int checkWin(int x, int y, int player)
 
 }
 
-// Creation du socket d'ecoute
 // Envoi d'un message complet
 int sendMessage(int sock, const char *message)
 {
@@ -89,11 +89,17 @@ int sendMessage(int sock, const char *message)
     size_t len = strlen(message);
 
     while (total < len) {
+        // send não envia td de uma vez, pode repartir e cada retorno de send é
+        // quantos bytes conseguiu enviar
+
+        // sock é a conexão TCP por onde enviar a mensagem
+        // message + total é c ponteiros, ent aponta para o início da msg + até que parte enviou
+        // len - total é o quanto falta para enviar
         ssize_t n = send(sock, message + total,
                          len - total, 0);
 
         if (n <= 0)
-            return -1;
+            return -1; // erro
 
         total += n;
     }
@@ -107,13 +113,13 @@ int receiveMessage(int sock, char *message, int size)
     int i = 0;
 
     while (i < size - 1) {
-        ssize_t n = recv(sock, &message[i], 1, 0);
+        ssize_t n = recv(sock, &message[i], 1, 0); // lê 1 byte por vez
 
         if (n <= 0)
             return -1;
 
-        if (message[i] == '\n') {
-            message[i] = '\0';
+        if (message[i] == '\n') { // fim de mensagem
+            message[i] = '\0'; // troca pra fim de string para decodificar
             return 0;
         }
 
@@ -122,41 +128,54 @@ int receiveMessage(int sock, char *message, int size)
 
     return -1;
 }
-int createServer(int port)
+
+// Creation du socket d'ecoute
+int createServer(int port) // lado servidor
 {
     int sock;
     int opt = 1;
     struct sockaddr_in addr = {0};
 
+    // cria socket IPv4 TCP
+    // AF_INET -> define que o addr é IPv4
+    // tipo SOCK_STREAM é tipo TCP
+    // 0 é o protocolo (padrão para o SOCK_STREAM é TCP)
     sock = socket(AF_INET, SOCK_STREAM, 0);
 
-    if (sock < 0) {
+    if (sock < 0) { // se deu erro socket retorna -1, se correto retorna o número do socket
         perror("socket");
         exit(1);
     }
 
+    // abrir mesma porta mesmo fechando o programa, para usar mesmo addr
+    // passa o socket que vai configurar, SOL_SOCKET é opção do socket em geral
+    // SO_REUSEADDR para reusar a porta logo depois de fechar
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
                &opt, sizeof(opt));
 
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(port);
+    addr.sin_family = AF_INET; // addr ipv4
+    addr.sin_addr.s_addr = INADDR_ANY; //qualquer ip dessa máquina -> aceita conexões vindas de qualquer interface nessa máquina (wifi, cabo, 127.0.0.1)
+    addr.sin_port = htons(port); // a porta na ordem da rede (htons diexa na forma que o pc entende)
 
+    // bind "prende" o socket à porta usada, isso em todas as interfaces da rede
     if (bind(sock, (struct sockaddr *)&addr,
              sizeof(addr)) < 0) {
         perror("bind");
         exit(1);
     }
 
+    // listen começa a aceitar conexões com fila de até 5 pendentes
+    // recusa as que chegarem depois se tiver ja 5 esperando
     if (listen(sock, 5) < 0) {
         perror("listen");
         exit(1);
     }
 
-    return sock;
+    return sock; 
+
 }
 // Connexion vers un autre pair
-int connectPeer(const char *ip, int port)
+int connectPeer(const char *ip, int port) // lado cliente
 {
     int sock;
     struct sockaddr_in addr = {0};
@@ -171,12 +190,14 @@ int connectPeer(const char *ip, int port)
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
 
+    // converte o ip texto em binário
     if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
         printf("Adresse IP invalide\n");
         close(sock);
         return -1;
     }
 
+    // chama connect para o outro par
     if (connect(sock, (struct sockaddr *)&addr,
                 sizeof(addr)) < 0) {
         perror("connect");
@@ -194,11 +215,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    // extraídos da linha de comando
     int localPort = atoi(argv[1]);
-    char *peerIP = argv[2];
-    int peerPort = atoi(argv[3]);
+    char *peerIP = argv[2]; // ip do outro jogador
+    int peerPort = atoi(argv[3]); // porta do outro nó
     int myPlayer = atoi(argv[4]);
 
+    // valida jogada
     if (myPlayer != 1 && myPlayer != 2) {
         printf("Joueur invalide\n");
         return 1;
@@ -210,8 +233,13 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    // se conexão é fechada pelo outro par durante um send
+    // sem isso linux fecha o programa
+    // com isso send so retorna o erro
     signal(SIGPIPE, SIG_IGN);
 
+    // abre a porta e escuta uma vez no início
+    // server tem o numero do sock que foi retornado na função
     int server = createServer(localPort);
 
     int player = 1;
@@ -236,25 +264,38 @@ int main(int argc, char *argv[])
             printf("Votre tour, entrez x y : ");
             fflush(stdout);
 
-            if (scanf("%d %d", &x, &y) != 2)
-                break;
+            char input[128];
+            char extra;
 
-            if (!isValid(x, y)) {
+            if (fgets(input, sizeof(input), stdin) == NULL)
+                break;                       // fin de l'entree (Ctrl+D)
+            
+            if (sscanf(input, "%d %d %c", &x, &y, &extra) != 2 ||
+                !isValid(x, y)) {
                 printf("Coup invalide !\n");
                 continue;
             }
 
             // Connexion vers l'autre joueur
             int sock = connectPeer(peerIP, peerPort);
+            
 
             if (sock < 0) {
                 printf("Connexion impossible. Reessayez.\n");
                 continue;
             }
+            
+            /*============ CODE QUI RESOUDRE LE PROBLEME DE CONNEXTION MUTE===========
+                // agr se passar 5 segundos (por byte) sem chegar nenhum byte o recv devolve erro
+                // se n receber o ack termina a partida
+                struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
+                setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                            &timeout, sizeof(timeout));
+            */
 
             // Preparation du message
             snprintf(message, sizeof(message),
-                     "MOVE %d %d %d %d\n",
+                     "MOVE %d %d %d %d\n", // MOVE <turno> <jogador> <x> <y>
                      moves + 1, myPlayer, x, y);
 
             printf("Message envoye : %s", message);
@@ -271,14 +312,18 @@ int main(int argc, char *argv[])
                 break;
             }
 
-            close(sock);
+            close(sock); // apos receber confirmação fecha socket
 
         } else {
 
             // Tour de l'autre joueur
             printf("En attente de l'autre joueur...\n");
 
-            int client = accept(server, NULL, NULL);
+            struct sockaddr_in from;
+            socklen_t len = sizeof(from);
+             // trava o programa até alguém se conectar
+            // accept não reaproveita socket do servidor, cria um novo só para a quela conexão e chama de sock
+            int client = accept(server, (struct sockaddr *)&from, &len);
 
             if (client < 0) {
                 perror("accept");
@@ -286,9 +331,28 @@ int main(int argc, char *argv[])
                 break;
             }
 
+            // verifica se é o ip do jogador e não uma conexão qualquer 
+            // |-> Verification de l'adresse de l'expediteur
+            struct in_addr expected;
+            inet_pton(AF_INET, peerIP, &expected);
+
+            if (from.sin_addr.s_addr != expected.s_addr) {
+                printf("Connexion refusee : %s n'est pas l'adversaire\n",
+                       inet_ntoa(from.sin_addr));
+                close(client);
+                continue;
+            }
+
+            /*============ CODE QUI RESOUDRE LE PROBLEME DE CONNEXTION MUTE===========
+                // Limite de temps pour recevoir le message
+                struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+                            &timeout, sizeof(timeout));
+            */
+
             if (receiveMessage(client, message,
                                sizeof(message)) < 0) {
-                close(client);
+                close(client); // libera recurso e encerra conexão de forma mais limpa
                 continue;
             }
 
@@ -343,7 +407,7 @@ int main(int argc, char *argv[])
         player = 3 - player;
     }
 
-    close(server);
+    close(server); // encerra socket do servidor
 
     return result;
 }
