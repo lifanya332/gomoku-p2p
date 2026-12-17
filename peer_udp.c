@@ -79,10 +79,27 @@ int checkWin(int x, int y, int player)
 
     return 0;
 }
+
+// Hachage FNV-1a 32 bits du plateau
+// c 32 bits são aprox 4 bilhoes de valores possiveis -> quase impossível de dois tabuleiros diferentes terem a mesma hash
+unsigned int boardHash(void)
+{
+    unsigned int h = 2166136261u;          // valeur initiale (offset basis)
+
+    for (int i = 0; i < SIZE; i++)
+        for (int j = 0; j < SIZE; j++) {
+            h ^= (unsigned int)board[i][j]; // posição de cada casa influencia a mistura (trocar jogadas de lugar vai mudar o hash)
+            h *= 16777619u;                 
+        }
+
+    return h;
+}
+
 // Creation du socket UDP
 // mesmo socket para enviar e receber msgs durante toda a partida
 int createUDP(int port)
 {
+
     int sock;
     struct sockaddr_in addr = {0};
 
@@ -108,6 +125,7 @@ int createUDP(int port)
 
     return sock;
 }
+    
 // Envoi d'un message UDP - datagrama
 int sendUDP(int sock, const char *message,
             struct sockaddr_in *peer)
@@ -166,6 +184,7 @@ int main(int argc, char *argv[])
     int peerPort = atoi(argv[3]);
     int myPlayer = atoi(argv[4]);
 
+
     if (myPlayer != 1 && myPlayer != 2) {
         printf("Joueur invalide\n");
         return 1;
@@ -216,6 +235,9 @@ int main(int argc, char *argv[])
     char outgoing[128]; // guarda ultima jogada enviada para poder reenviar
     char input[128]; // entrada do teclado
 
+    unsigned int pendingHash = 0; // hachage attendu pour le coup en attente
+    unsigned int lastHash = 0;    // hachage envoye pour le dernier coup recu
+
     printf("=== GOMOKU P2P UDP ===\n");
     printf("Vous etes le joueur %d (%c)\n",
            myPlayer, myPlayer == 1 ? 'X' : 'O');
@@ -262,14 +284,27 @@ int main(int argc, char *argv[])
 
                 int turn, sender, rx, ry;
                 char extra;
+                unsigned int hash;
 
                 // Reception d'une confirmation
                 // so aceita o ACK se estava esperando e se o turno for igual ao turno esperado
                 // para ignorar ACKs antigos
-                if (sscanf(message, "ACK %d %c",
-                           &turn, &extra) == 1) {
-
+                // sscanf espera 2 valores : turno e hash
+                if (sscanf(message, "ACK %d %u %c",
+                           &turn, &hash, &extra) == 2) {
                     if (pending && turn == pendingTurn) {
+                        if (hash != pendingHash) {
+                            printf("Divergence detectee : les plateaux ne sont plus identiques.\n");
+                            printf("Partie interrompue.\n");
+                            result = 1;
+
+                            // Prevenir l'adversaire avant d'arreter
+                            snprintf(message, sizeof(message),
+                                     "DIVERGENCE %d", turn);
+                            sendUDP(sock, message, &peer);
+
+                            break;
+                        }
                         pending = 0;
                         printf("Coup confirme !\n");
                     }
@@ -285,9 +320,23 @@ int main(int argc, char *argv[])
                         printf("Divergence detectee : les plateaux ne sont plus identiques.\n");
                         printf("Partie interrompue.\n");
                         result = 1;
+
+                        // Prevenir l'adversaire avant d'arreter
+                        snprintf(message, sizeof(message),
+                                 "DIVERGENCE %d", turn);
+                        sendUDP(sock, message, &peer);
+                        
                         break;
                     }
                     // sinon : ERROR ancien ou inattendu -> ignore
+                }
+
+                else if (sscanf(message, "DIVERGENCE %d %c",
+                                &turn, &extra) == 1) {
+                    printf("\nL'adversaire a detecte une divergence au tour %d.\n", turn);
+                    printf("Partie interrompue.\n");
+                    result = 1;
+                    break;
                 }
 
                 // Reception d'un coup
@@ -304,7 +353,7 @@ int main(int argc, char *argv[])
                         rx == lastX && ry == lastY) {
 
                         snprintf(message, sizeof(message),
-                                 "ACK %d", turn);
+                                 "ACK %d %u", turn, lastHash);
 
                         sendUDP(sock, message, &peer);
                     }
@@ -326,9 +375,10 @@ int main(int argc, char *argv[])
                         lastTurn = turn;
                         lastX = rx;
                         lastY = ry;
+                        lastHash = boardHash();
 
                         snprintf(message, sizeof(message),
-                                 "ACK %d", turn);
+                                 "ACK %d %u", turn, lastHash);
 
                         sendUDP(sock, message, &peer);
 
@@ -404,6 +454,7 @@ int main(int argc, char *argv[])
 
             pending = 1;
             pendingTurn = moves;
+            pendingHash = boardHash(); // tabuleiro já está com a jogada atual
             retries = 0;
             sentTime = time(NULL);
 

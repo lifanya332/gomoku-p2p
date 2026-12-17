@@ -82,6 +82,21 @@ int checkWin(int x, int y, int player)
 
 }
 
+// Hachage FNV-1a 32 bits du plateau
+// c 32 bits são aprox 4 bilhoes de valores possiveis -> quase impossível de dois tabuleiros diferentes terem a mesma hash
+unsigned int boardHash(void)
+{
+    unsigned int h = 2166136261u;          // valeur initiale (offset basis)
+
+    for (int i = 0; i < SIZE; i++)
+        for (int j = 0; j < SIZE; j++) {
+            h ^= (unsigned int)board[i][j]; // posição de cada casa influencia a mistura (trocar jogadas de lugar vai mudar o hash)
+            h *= 16777619u;                 
+        }
+
+    return h;
+}
+
 // Envoi d'un message complet
 int sendMessage(int sock, const char *message)
 {
@@ -174,6 +189,7 @@ int createServer(int port) // lado servidor
     return sock; 
 
 }
+
 // Connexion vers un autre pair
 int connectPeer(const char *ip, int port) // lado cliente
 {
@@ -207,6 +223,7 @@ int connectPeer(const char *ip, int port) // lado cliente
 
     return sock;
 }
+
 int main(int argc, char *argv[])
 {
     if (argc != 5) {
@@ -281,6 +298,13 @@ int main(int argc, char *argv[])
             
 
             if (sock < 0) {
+                // Partie deja commencee : l'adversaire a quitte (fin ou divergence)
+                if (moves > 0) {
+                    printf("L'adversaire ne repond plus. Partie interrompue.\n");
+                    result = 1;
+                    break;
+                }
+                // Debut de partie : l'adversaire n'est peut-etre pas encore lance
                 printf("Connexion impossible. Reessayez.\n");
                 continue;
             }
@@ -293,6 +317,10 @@ int main(int argc, char *argv[])
                             &timeout, sizeof(timeout));
             */
 
+            // Hachage attendu : plateau avec mon coup applique
+            board[x][y] = myPlayer;
+            unsigned int expected = boardHash();
+
             // Preparation du message
             snprintf(message, sizeof(message),
                      "MOVE %d %d %d %d\n", // MOVE <turno> <jogador> <x> <y>
@@ -300,11 +328,14 @@ int main(int argc, char *argv[])
 
             printf("Message envoye : %s", message);
 
+            unsigned int received;
+
+
             // Envoi du coup et attente de confirmation
             if (sendMessage(sock, message) < 0 ||
                 receiveMessage(sock, message,
                                sizeof(message)) < 0 ||
-                strcmp(message, "ACK") != 0) {
+                sscanf(message, "ACK %u %c", &received, &extra) != 1) {
 
                 printf("Erreur de communication\n");
                 close(sock);
@@ -313,6 +344,15 @@ int main(int argc, char *argv[])
             }
 
             close(sock); // apos receber confirmação fecha socket
+
+            // Comparaison des plateaux
+            // usa hash recebida no ack
+            if (received != expected) {
+                printf("Divergence detectee : les plateaux ne sont plus identiques.\n");
+                printf("Partie interrompue.\n");
+                result = 1;
+                break;
+            }
 
         } else {
 
@@ -375,8 +415,12 @@ int main(int argc, char *argv[])
                 continue;
             }
 
-            // Confirmation du coup
-            if (sendMessage(client, "ACK\n") < 0) {
+            // Confirmation du coup avec le hachage du plateau
+            board[x][y] = player;          // applique le coup pour calculer le hachage
+            
+            snprintf(message, sizeof(message),
+                     "ACK %u\n", boardHash());
+            if (sendMessage(client, message) < 0) {
                 close(client);
                 result = 1;
                 break;
@@ -385,8 +429,7 @@ int main(int argc, char *argv[])
             close(client);
         }
 
-        // Mise a jour du plateau local
-        board[x][y] = player;
+        // Mise a jour du plateau local (déja fait au moment du hashage)
         moves++;
 
         // Verification de la victoire
