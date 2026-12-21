@@ -1,3 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -81,7 +84,7 @@ int checkWin(int x, int y, int player)
 }
 
 // Hachage FNV-1a 32 bits du plateau
-// c 32 bits são aprox 4 bilhoes de valores possiveis -> quase impossível de dois tabuleiros diferentes terem a mesma hash
+// Des plateaux differents peuvent avoir le meme hachage : pas une authentification.
 unsigned int boardHash(void)
 {
     unsigned int h = 2166136261u;          // valeur initiale (offset basis)
@@ -143,373 +146,380 @@ int sendUDP(int sock, const char *message,
 
     return 0;
 }
-// Reception d'un message UDP
-int receiveUDP(int sock, char *message, int size,
-               struct sockaddr_in *peer)
+// Nombre maximal de spectateurs par joueur.
+#define MAX_SPECTATORS 16
+#define MAX_PEERS (MAX_SPECTATORS + 1)
+#define MAX_MOVES (SIZE * SIZE)
+#define RETRY_MS 2000
+#define MAX_RETRIES 5
+#define FINISH_MS 15000
+
+typedef struct {
+    int sender, x, y;
+    unsigned int hash;
+} MoveRecord;
+
+// Horloge monotone pour les retransmissions.
+static int64_t nowMs(void)
 {
-    struct sockaddr_in sender = {0}; // pega addr source
-    socklen_t len = sizeof(sender);
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
-    // msg_trunc + n>=size garantem que só vai aceitar msgs ate 128
-    // se o tamanho real for maior a msg é recusada para proteger contra mensagens muito grandes
-    ssize_t n = recvfrom(sock, message, size - 1,
-                         MSG_TRUNC,
-                         (struct sockaddr *)&sender,
-                         &len);
-
-    if (n <= 0 || n >= size)
+static int parsePort(const char *text)
+{
+    char *end;
+    errno = 0;
+    long port = strtol(text, &end, 10);
+    if (errno || end == text || *end || port < 1 || port > 65535)
         return -1;
+    return (int)port;
+}
 
-    // Verification de l'adresse de l'expediteur
-    // aqui da para comparar a porta tbm pois as mensagens são sempre enviadas pelo mesmo socket com porta fixa
-    // apenas verifica se bate o endereço, mas não protege contra IP spoofing
-  if (sender.sin_addr.s_addr != peer->sin_addr.s_addr ||
-        sender.sin_port != peer->sin_port)
+static int samePeer(const struct sockaddr_in *a,
+                    const struct sockaddr_in *b)
+{
+    return a->sin_addr.s_addr == b->sin_addr.s_addr &&
+           a->sin_port == b->sin_port;
+}
+
+// Reception d'un datagramme et identification du pair source.
+static int receiveUDP(int sock, char *message, int size,
+                      struct sockaddr_in peers[], int count)
+{
+    struct sockaddr_in sender = {0};
+    socklen_t len = sizeof(sender);
+    ssize_t n = recvfrom(sock, message, size - 1, MSG_TRUNC,
+                         (struct sockaddr *)&sender, &len);
+
+    if (n <= 0 || n >= size || memchr(message, '\0', (size_t)n))
         return -1;
 
     message[n] = '\0';
+    for (int i = 0; i < count; i++)
+        if (samePeer(&sender, &peers[i]))
+            return i;
 
+    return -1;
+}
+
+static void sendAck(int sock, struct sockaddr_in *peer,
+                    int turn, unsigned int hash)
+{
+    char msg[128];
+    snprintf(msg, sizeof(msg), "ACK %d %u", turn, hash);
+    sendUDP(sock, msg, peer);
+}
+
+static void notifyDivergence(int sock, struct sockaddr_in peers[],
+                             int count, int turn)
+{
+    char msg[128];
+    snprintf(msg, sizeof(msg), "DIVERGENCE %d", turn);
+    for (int i = 0; i < count; i++)
+        sendUDP(sock, msg, &peers[i]);
+}
+
+static int gameFinished(int x, int y, int player, int moves)
+{
+    if (checkWin(x, y, player)) {
+        printf("Joueur %d gagne !\n", player);
+        return 1;
+    }
+    if (moves == MAX_MOVES) {
+        printf("Match nul !\n");
+        return 1;
+    }
     return 0;
+}
+
+static void showTurn(int player, int myPlayer)
+{
+    if (myPlayer == 0)
+        printf("Spectateur : en attente du joueur %d...\n", player);
+    else if (player == myPlayer)
+        printf("Votre tour, entrez x y :\n");
+    else
+        printf("En attente de l'autre joueur...\n");
 }
 
 int main(int argc, char *argv[])
 {
-    if (argc != 5) {
-        printf("Usage: %s local_port peer_ip peer_port player\n",
+    if (argc < 5 || (argc - 5) % 2 != 0 ||
+        (argc - 5) / 2 > MAX_SPECTATORS) {
+        printf("Usage joueur : %s local_port peer_ip peer_port 1|2 [spectateur_ip port ...]\n",
+               argv[0]);
+        printf("Usage spectateur : %s local_port joueur1_ip port1 0 joueur2_ip port2\n",
                argv[0]);
         return 1;
     }
 
-    int localPort = atoi(argv[1]);
-    int peerPort = atoi(argv[3]);
-    int myPlayer = atoi(argv[4]);
-
-
-    if (myPlayer != 1 && myPlayer != 2) {
+    if (strcmp(argv[4], "0") != 0 && strcmp(argv[4], "1") != 0 &&
+        strcmp(argv[4], "2") != 0) {
         printf("Joueur invalide\n");
         return 1;
     }
 
-    if (localPort < 1 || localPort > 65535 ||
-        peerPort < 1 || peerPort > 65535) {
-        printf("Port invalide\n");
+    int myPlayer = atoi(argv[4]);
+    int localPort = parsePort(argv[1]);
+    if (localPort < 0 || (myPlayer == 0 && argc != 7)) {
+        printf("Configuration invalide\n");
         return 1;
     }
 
-    struct sockaddr_in peer = {0};
+    // Joueur : peers[0] = adversaire, peers[1..] = spectateurs.
+    // Spectateur : peers[0] = joueur 1, peers[1] = joueur 2.
+    struct sockaddr_in peers[MAX_PEERS] = {0};
+    int count = 1 + (argc - 5) / 2;
 
-    peer.sin_family = AF_INET;
-    peer.sin_port = htons(peerPort);
+    for (int i = 0; i < count; i++) {
+        int arg = i == 0 ? 2 : 5 + 2 * (i - 1);
+        int p = parsePort(argv[arg + 1]);
+        peers[i].sin_family = AF_INET;
+        if (p < 0 || inet_pton(AF_INET, argv[arg],
+                               &peers[i].sin_addr) != 1) {
+            printf("Adresse de pair invalide\n");
+            return 1;
+        }
+        peers[i].sin_port = htons(p);
 
-    if (inet_pton(AF_INET, argv[2], &peer.sin_addr) != 1) {
-        printf("Adresse IP invalide\n");
-        return 1;
+        for (int j = 0; j < i; j++) {
+            if (samePeer(&peers[i], &peers[j])) {
+                printf("Adresse de pair en double\n");
+                return 1;
+            }
+        }
     }
 
     int sock = createUDP(localPort);
+    setvbuf(stdin, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IOLBF, 0);
 
+    int player = 1, moves = 0, finished = 0, result = 0;
+    int pendingTurn = 0;
+    unsigned int pendingHash = 0;
+    // Un ACK distinct par destinataire.
+    int awaiting[MAX_PEERS] = {0};
+    int pending = 0, spectatorPhase = 0, retries = 0;
+    int64_t sentTime = 0, finishTime = 0;
+    char message[128], outgoing[128], input[128];
 
-    // variáveis de estado para sempre lembrar em que situação está
-    // pois não fica parado esperando uma coisa de cada vez
-
-    int player = 1;
-    int moves = 0;
-    int x, y;
-
-    int pending = 0; // se = 1 indica que enviou a jogada e espera o ACK
-    int pendingTurn = 0; // num do turno que está esperando confirmação
-    int retries = 0; // quantas vezes reenviou
-    int finished = 0;
-
-    // ultima jogada recebida
-    int lastTurn = 0;
-    int lastX = -1;
-    int lastY = -1;
-
-    int result = 0;
-
-    time_t sentTime = 0; // quando enviou pela ultima vez para saber se passou 2s para reenviar
-    time_t finishTime = 0; // espera de 15s depois do fim da partida
-
-    char message[128]; // buffer das msgs recebidas
-    char outgoing[128]; // guarda ultima jogada enviada para poder reenviar
-    char input[128]; // entrada do teclado
-
-    unsigned int pendingHash = 0; // hachage attendu pour le coup en attente
-    unsigned int lastHash = 0;    // hachage envoye pour le dernier coup recu
+    // Historique des coups : ACK d'un doublon avec le hash du tour original.
+    MoveRecord history[MAX_MOVES + 1] = {0};
 
     printf("=== GOMOKU P2P UDP ===\n");
-    printf("Vous etes le joueur %d (%c)\n",
-           myPlayer, myPlayer == 1 ? 'X' : 'O');
+    if (myPlayer == 0)
+        printf("Mode spectateur\n");
+    else
+        printf("Vous etes le joueur %d (%c)\n",
+               myPlayer, myPlayer == 1 ? 'X' : 'O');
 
     displayBoard();
-
-    if (player == myPlayer)
-        printf("Votre tour, entrez x y :\n");
-    else
-        printf("En attente de l'autre joueur...\n");
+    showTurn(player, myPlayer);
 
     while (1) {
+        struct pollfd fds[2] = {
+            { .fd = sock, .events = POLLIN },
+            { .fd = (!finished && !pending && player == myPlayer)
+                    ? STDIN_FILENO : -1, .events = POLLIN }
+        };
 
-        struct pollfd fds[2];
-
-        // Surveillance du socket
-        fds[0].fd = sock;
-        fds[0].events = POLLIN;
-
-        // Surveillance du clavier
-        // fd = -1 ignora a posição (teclado só vigiado quando é meu turno)
-        // quando a partida não acabou e não está esperando ack
-        fds[1].fd =
-            (!finished && !pending &&
-             player == myPlayer) ? STDIN_FILENO : -1;
-
-        fds[1].events = POLLIN;
-
-        int ret = poll(fds, 2, 200); // vai rodar pelo menos 5 vezes por segundo para verificar se passou 2s sem ACK
-
+        int ret = poll(fds, 2, 200);
         if (ret < 0) {
+            if (errno == EINTR)
+                continue;
             perror("poll");
             result = 1;
             break;
         }
 
-        // Reception d'un message
         if (fds[0].revents & POLLIN) {
+            int source = receiveUDP(sock, message, sizeof(message),
+                                    peers, count);
 
-            if (receiveUDP(sock, message,
-                           sizeof(message), &peer) == 0) {
-
+            if (source >= 0) {
                 printf("Message recu : %s\n", message);
-
                 int turn, sender, rx, ry;
-                char extra;
                 unsigned int hash;
+                char extra;
 
-                // Reception d'une confirmation
-                // so aceita o ACK se estava esperando e se o turno for igual ao turno esperado
-                // para ignorar ACKs antigos
-                // sscanf espera 2 valores : turno e hash
                 if (sscanf(message, "ACK %d %u %c",
                            &turn, &hash, &extra) == 2) {
-                    if (pending && turn == pendingTurn) {
+                    if (pending && turn == pendingTurn && awaiting[source]) {
                         if (hash != pendingHash) {
-                            printf("Divergence detectee : les plateaux ne sont plus identiques.\n");
-                            printf("Partie interrompue.\n");
+                            printf("Divergence detectee au tour %d.\n", turn);
+                            notifyDivergence(sock, peers, count, turn);
                             result = 1;
-
-                            // Prevenir l'adversaire avant d'arreter
-                            snprintf(message, sizeof(message),
-                                     "DIVERGENCE %d", turn);
-                            sendUDP(sock, message, &peer);
-
                             break;
                         }
-                        pending = 0;
-                        printf("Coup confirme !\n");
+
+                        awaiting[source] = 0;
+                        pending--;
+                        printf("ACK confirme : pair %d, tour %d\n",
+                               source, turn);
+                        if (pending == 0 && spectatorPhase) {
+                            // Le joueur adverse ne recoit le coup qu'apres
+                            // confirmation de tous les spectateurs.
+                            spectatorPhase = 0;
+                            awaiting[0] = 1;
+                            pending = 1;
+                            retries = 0;
+                            sentTime = nowMs();
+                            if (sendUDP(sock, outgoing, &peers[0]) < 0) {
+                                result = 1;
+                                break;
+                            }
+                        } else if (pending == 0) {
+                            printf("Coup confirme par tous les pairs !\n");
+                            if (!finished)
+                                showTurn(player, myPlayer);
+                        }
                     }
-
-                }
-
-                // Reception d'un refus : divergence des plateaux
-                else if (sscanf(message, "ERROR %d %c",
-                                &turn, &extra) == 1) {
-
-                    if (pending && turn == pendingTurn) {
-                        printf("\nL'adversaire a refuse le coup du tour %d.\n", turn);
-                        printf("Divergence detectee : les plateaux ne sont plus identiques.\n");
-                        printf("Partie interrompue.\n");
+                } else if (sscanf(message, "ERROR %d %c",
+                                  &turn, &extra) == 1) {
+                    if (pending && turn == pendingTurn && awaiting[source]) {
+                        printf("Coup refuse au tour %d. Partie interrompue.\n",
+                               turn);
+                        notifyDivergence(sock, peers, count, turn);
                         result = 1;
-
-                        // Prevenir l'adversaire avant d'arreter
-                        snprintf(message, sizeof(message),
-                                 "DIVERGENCE %d", turn);
-                        sendUDP(sock, message, &peer);
-                        
                         break;
                     }
-                    // sinon : ERROR ancien ou inattendu -> ignore
-                }
-
-                else if (sscanf(message, "DIVERGENCE %d %c",
-                                &turn, &extra) == 1) {
-                    printf("\nL'adversaire a detecte une divergence au tour %d.\n", turn);
-                    printf("Partie interrompue.\n");
-                    result = 1;
-                    break;
-                }
-
-                // Reception d'un coup
-                else if (sscanf(message,
-                                "MOVE %d %d %d %d %c",
-                                &turn, &sender,
-                                &rx, &ry, &extra) == 4) {
-
-                    // Detection d'un message duplique
-                    // sabe se o ack enviado se perdeu e o outro jogador reenviou a jogada
-                    // só envia dnv o ack pq já recebeu a jogada
-                    if (turn == lastTurn &&
-                        sender == 3 - myPlayer &&
-                        rx == lastX && ry == lastY) {
-
-                        snprintf(message, sizeof(message),
-                                 "ACK %d %u", turn, lastHash);
-
-                        sendUDP(sock, message, &peer);
+                } else if (sscanf(message, "DIVERGENCE %d %c",
+                                  &turn, &extra) == 1) {
+                    // Ignore les avis manifestement anciens ou hors partie.
+                    if (turn >= 1 && turn >= moves - 1 &&
+                        turn <= moves + 1) {
+                        printf("Divergence signalee au tour %d. Partie interrompue.\n",
+                               turn);
+                        result = 1;
+                        break;
                     }
+                } else if (sscanf(message, "MOVE %d %d %d %d %c",
+                                  &turn, &sender, &rx, &ry, &extra) == 4) {
+                    // Le joueur annonce doit correspondre a l'endpoint UDP.
+                    int validSource = myPlayer == 0
+                        ? sender == source + 1
+                        : source == 0 && sender == 3 - myPlayer;
 
-                    // Verification du nouveau coup
-                    else if (!finished &&
-                             sender == player && // vez do outro jogador
-                             sender != myPlayer &&
-                             turn == moves + 1 && // é o turno esperado
-                             isValid(rx, ry)) {
+                    if (!validSource || turn < 1 || turn > MAX_MOVES)
+                        continue;
 
-                        // Le coup suivant confirme le precedent
-                        // se mandou a prox é pq recebeu a minha, mesmo que o ack confirmando tenha se perdido
-                        pending = 0;
-
+                    if (turn <= moves) {
+                        // Doublon : renvoyer le hash de CE tour, sans rejouer.
+                        MoveRecord old = history[turn];
+                        if (old.sender == sender && old.x == rx && old.y == ry)
+                            sendAck(sock, &peers[source], turn, old.hash);
+                        else
+                            printf("Message ancien ou contradictoire ignore (tour %d)\n",
+                                   turn);
+                    } else if (turn > moves + 1) {
+                        // Un message du futur peut arriver trop tot.
+                        // La retransmission le fera revenir au bon moment.
+                        printf("Message futur ignore (tour %d)\n", turn);
+                    } else if (!finished && sender == player &&
+                               !spectatorPhase && isValid(rx, ry)) {
                         board[rx][ry] = sender;
                         moves++;
+                        unsigned int h = boardHash();
+                        history[turn] = (MoveRecord){sender, rx, ry, h};
 
-                        lastTurn = turn;
-                        lastX = rx;
-                        lastY = ry;
-                        lastHash = boardHash();
-
-                        snprintf(message, sizeof(message),
-                                 "ACK %d %u", turn, lastHash);
-
-                        sendUDP(sock, message, &peer);
-
+                        sendAck(sock, &peers[source], turn, h);
                         displayBoard();
 
-                        if (checkWin(rx, ry, sender)) {
-                            printf("Joueur %d gagne !\n",
-                                   sender);
-
+                        player = 3 - player;
+                        if (gameFinished(rx, ry, sender, moves)) {
                             finished = 1;
-                            finishTime = time(NULL);
+                            finishTime = nowMs();
+                        } else if (!pending) {
+                            showTurn(player, myPlayer);
                         }
-
-                        else if (moves == SIZE * SIZE) {
-                            printf("Match nul !\n");
-
-                            finished = 1;
-                            finishTime = time(NULL);
-                        }
-
-                        else {
-                            player = 3 - player;
-                            printf("Votre tour, entrez x y :\n");
-                        }
-                    }
-
-                    // Message ancien (retard ou reordonnancement) : deja traite, ignore
-                    else if (turn <= moves) {
-                        printf("Message ancien ignore (tour %d)\n", turn);
-                    }
-
-                    else {
+                        // Si notre ACK precedent est perdu, on continue
+                        // a le demander : un MOVE ne remplace pas le hash.
+                    } else {
+                        snprintf(message, sizeof(message), "ERROR %d", turn);
+                        sendUDP(sock, message, &peers[source]);
                         printf("Coup refuse !\n");
-                        snprintf(message, sizeof(message),
-                                 "ERROR %d", turn);
-                        sendUDP(sock, message, &peer);
                     }
                 }
             }
         }
 
-        // Saisie du joueur local
-        if (!finished && !pending &&
-            player == myPlayer &&
-            (fds[1].revents & POLLIN)) {
-
+        // Le spectateur n'a jamais acces a la saisie.
+        if (!finished && !pending && player == myPlayer &&
+            (fds[1].revents & (POLLIN | POLLHUP))) {
+            int x, y;
             char extra;
-
             if (fgets(input, sizeof(input), stdin) == NULL)
                 break;
 
-            if (sscanf(input, "%d %d %c",
-                       &x, &y, &extra) != 2 ||
+            if (sscanf(input, "%d %d %c", &x, &y, &extra) != 2 ||
                 !isValid(x, y)) {
-
                 printf("Coup invalide ! Reessayez :\n");
                 continue;
             }
 
-            snprintf(outgoing, sizeof(outgoing),
-                     "MOVE %d %d %d %d",
-                     moves + 1, myPlayer, x, y);
+            board[x][y] = myPlayer;
+            moves++;
+            pendingTurn = moves;
+            pendingHash = boardHash();
+            history[moves] = (MoveRecord){myPlayer, x, y, pendingHash};
 
-            if (sendUDP(sock, outgoing, &peer) < 0) {
-                result = 1;
+            snprintf(outgoing, sizeof(outgoing), "MOVE %d %d %d %d",
+                     moves, myPlayer, x, y);
+
+            memset(awaiting, 0, sizeof(awaiting));
+            spectatorPhase = count > 1;
+            int first = spectatorPhase ? 1 : 0;
+            pending = 0;
+            for (int i = first; i < count; i++) {
+                awaiting[i] = 1;
+                pending++;
+                if (sendUDP(sock, outgoing, &peers[i]) < 0)
+                    result = 1;
+            }
+            if (result) {
+                notifyDivergence(sock, peers, count, moves);
                 break;
             }
 
             printf("Message envoye : %s\n", outgoing);
-
-            board[x][y] = myPlayer;
-            moves++;
-
-            pending = 1;
-            pendingTurn = moves;
-            pendingHash = boardHash(); // tabuleiro já está com a jogada atual
             retries = 0;
-            sentTime = time(NULL);
+            sentTime = nowMs();
 
             displayBoard();
-
-            if (checkWin(x, y, myPlayer)) {
-                printf("Joueur %d gagne !\n", myPlayer);
-
+            player = 3 - player;
+            if (gameFinished(x, y, myPlayer, moves)) {
                 finished = 1;
-                finishTime = time(NULL);
-            }
-
-            else if (moves == SIZE * SIZE) {
-                printf("Match nul !\n");
-
-                finished = 1;
-                finishTime = time(NULL);
-            }
-
-            else {
-                player = 3 - player;
-                printf("En attente de l'autre joueur...\n");
+                finishTime = nowMs();
+            } else {
+                printf("En attente des confirmations...\n");
             }
         }
 
-        // Retransmission en cas de perte du message
-        if (pending && time(NULL) - sentTime >= 2) {
-
-            if (retries >= 5) {
-                printf("Erreur : aucune confirmation recue.\n");
-                printf("La partie est interrompue.\n");
-
+        // Retransmission uniquement vers les pairs sans ACK.
+        if (pending && nowMs() - sentTime >= RETRY_MS) {
+            if (retries >= MAX_RETRIES) {
+                printf("Erreur : confirmation manquante. Partie interrompue.\n");
+                notifyDivergence(sock, peers, count, pendingTurn);
                 result = 1;
                 break;
             }
 
             printf("Retransmission : %s\n", outgoing);
-
-            sendUDP(sock, outgoing, &peer);
+            for (int i = 0; i < count; i++)
+                if (awaiting[i])
+                    sendUDP(sock, outgoing, &peers[i]);
 
             retries++;
-            sentTime = time(NULL);
+            sentTime = nowMs();
         }
 
-        // Attente finale pour confirmer les derniers messages
-        // fica esperando mais 15s (coisa que o TCP faz segurando a porta) para por exemplo:
-        // se meu ACK se perdeu o outro jogador reenvia a ultima jogada
-        // eu preciso receber e confirmar pq se não vai gerar erro e ele vai desistir da partida
-        if (finished && !pending &&
-            time(NULL) - finishTime >= 15) {
+        // La derniere confirmation peut aussi etre perdue.
+        if (finished && !pending && nowMs() - finishTime >= FINISH_MS)
             break;
-        }
     }
 
     close(sock);
-
     return result;
-}  
+}

@@ -224,10 +224,38 @@ int connectPeer(const char *ip, int port) // lado cliente
     return sock;
 }
 
+// Envoi du coup a un spectateur et verification de son ACK
+int notifySpectator(const char *ip, int port, const char *move,
+                    unsigned int expected)
+{
+    int sock = connectPeer(ip, port);
+    if (sock < 0)
+        return -1;
+
+    struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+                   &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
+                   &timeout, sizeof(timeout)) < 0) {
+        close(sock);
+        return -1;
+    }
+
+    char reply[128], extra;
+    unsigned int received;
+    int ok = sendMessage(sock, move) == 0 &&
+             receiveMessage(sock, reply, sizeof(reply)) == 0 &&
+             sscanf(reply, "ACK %u %c", &received, &extra) == 1 &&
+             received == expected;
+
+    close(sock);
+    return ok ? 0 : -1;
+}
+
 int main(int argc, char *argv[])
 {
-    if (argc != 5) {
-        printf("Usage: %s local_port peer_ip peer_port player\n",
+    if (argc < 5 || (argc - 5) % 2 != 0) {
+        printf("Usage: %s local_port peer_ip peer_port player [ip port ...]\n",
                argv[0]);
         return 1;
     }
@@ -239,7 +267,8 @@ int main(int argc, char *argv[])
     int myPlayer = atoi(argv[4]);
 
     // valida jogada
-    if (myPlayer != 1 && myPlayer != 2) {
+    if ((strcmp(argv[4], "0") != 0 && strcmp(argv[4], "1") != 0 &&
+         strcmp(argv[4], "2") != 0) || (myPlayer == 0 && argc != 7)) {
         printf("Joueur invalide\n");
         return 1;
     }
@@ -248,6 +277,18 @@ int main(int argc, char *argv[])
         peerPort < 1 || peerPort > 65535) {
         printf("Port invalide\n");
         return 1;
+    }
+
+    struct in_addr validIP;
+    if (inet_pton(AF_INET, peerIP, &validIP) != 1)
+        return 1;
+    for (int i = 5; i < argc; i += 2) {
+        int p = atoi(argv[i + 1]);
+        if (p < 1 || p > 65535 ||
+            inet_pton(AF_INET, argv[i], &validIP) != 1) {
+            printf("Adresse de pair invalide\n");
+            return 1;
+        }
     }
 
     // se conexão é fechada pelo outro par durante um send
@@ -266,8 +307,11 @@ int main(int argc, char *argv[])
     char message[128];
 
     printf("=== GOMOKU P2P TCP ===\n");
-    printf("Vous etes le joueur %d (%c)\n",
-           myPlayer, myPlayer == 1 ? 'X' : 'O');
+    if (myPlayer == 0)
+        printf("Mode spectateur\n");
+    else
+        printf("Vous etes le joueur %d (%c)\n",
+               myPlayer, myPlayer == 1 ? 'X' : 'O');
 
     printf("Port local : %d\n", localPort);
 
@@ -328,8 +372,24 @@ int main(int argc, char *argv[])
 
             printf("Message envoye : %s", message);
 
-            unsigned int received;
+            // Tous les spectateurs recoivent le coup avant l'adversaire.
+            int spectatorOK = 1;
+            for (int i = 5; i < argc; i += 2) {
+                if (notifySpectator(argv[i], atoi(argv[i + 1]),
+                                    message, expected) < 0) {
+                    printf("Erreur spectateur : %s:%s\n",
+                           argv[i], argv[i + 1]);
+                    spectatorOK = 0;
+                    break;
+                }
+            }
+            if (!spectatorOK) {
+                close(sock);
+                result = 1;
+                break;
+            }
 
+            unsigned int received;
 
             // Envoi du coup et attente de confirmation
             if (sendMessage(sock, message) < 0 ||
@@ -374,7 +434,9 @@ int main(int argc, char *argv[])
             // verifica se é o ip do jogador e não uma conexão qualquer 
             // |-> Verification de l'adresse de l'expediteur
             struct in_addr expected;
-            inet_pton(AF_INET, peerIP, &expected);
+            const char *sourceIP =
+                (myPlayer == 0 && player == 2) ? argv[5] : peerIP;
+            inet_pton(AF_INET, sourceIP, &expected);
 
             if (from.sin_addr.s_addr != expected.s_addr) {
                 printf("Connexion refusee : %s n'est pas l'adversaire\n",
