@@ -212,13 +212,35 @@ static void sendAck(int sock, struct sockaddr_in *peer,
     sendUDP(sock, msg, peer);
 }
 
-static void notifyDivergence(int sock, struct sockaddr_in peers[],
-                             int count, int turn)
+// Message de fin de partie (DIVERGENCE ou ABANDON) envoye a tous les pairs actifs
+static void notifyEnd(int sock, struct sockaddr_in peers[], const int active[],
+                      int count, const char *type, int turn)
 {
     char msg[128];
-    snprintf(msg, sizeof(msg), "DIVERGENCE %d", turn);
+    snprintf(msg, sizeof(msg), "%s %d", type, turn);
     for (int i = 0; i < count; i++)
-        sendUDP(sock, msg, &peers[i]);
+        if (active[i])
+            sendUDP(sock, msg, &peers[i]);
+}
+
+// Meilleur effort : un spectateur en echec est ignore et la partie continue.
+// Il recoit EXCLU pour que son programme s'arrete au lieu d'attendre.
+static void dropSpectator(int sock, struct sockaddr_in peers[], int active[],
+                          int awaiting[], int *pending, int i, int turn)
+{
+    char msg[128], ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &peers[i].sin_addr, ip, sizeof(ip));
+    printf("Spectateur %s:%d ignore, la partie continue.\n",
+           ip, ntohs(peers[i].sin_port));
+
+    snprintf(msg, sizeof(msg), "EXCLU %d", turn);
+    sendUDP(sock, msg, &peers[i]);
+
+    active[i] = 0;
+    if (awaiting[i]) {
+        awaiting[i] = 0;
+        (*pending)--;
+    }
 }
 
 static int gameFinished(int x, int y, int player, int moves)
@@ -302,6 +324,10 @@ int main(int argc, char *argv[])
     // Un ACK distinct par destinataire.
     int awaiting[MAX_PEERS] = {0};
     int pending = 0, spectatorPhase = 0, retries = 0;
+    // Pairs encore actifs : un spectateur ignore ne recoit plus rien.
+    int active[MAX_PEERS];
+    for (int i = 0; i < MAX_PEERS; i++)
+        active[i] = 1;
     int64_t sentTime = 0, finishTime = 0;
     char message[128], outgoing[128], input[128];
 
@@ -348,8 +374,19 @@ int main(int argc, char *argv[])
                            &turn, &hash, &extra) == 2) {
                     if (pending && turn == pendingTurn && awaiting[source]) {
                         if (hash != pendingHash) {
-                            printf("Divergence detectee au tour %d.\n", turn);
-                            notifyDivergence(sock, peers, count, turn);
+                            if (source != 0) {
+                                // Divergence chez un spectateur seulement :
+                                // les deux joueurs restent coherents.
+                                printf("Divergence chez un spectateur au tour %d.\n",
+                                       turn);
+                                dropSpectator(sock, peers, active, awaiting,
+                                              &pending, source, turn);
+                                continue;
+                            }
+                            printf("Divergence detectee au tour %d. Partie interrompue.\n",
+                                   turn);
+                            notifyEnd(sock, peers, active, count,
+                                      "DIVERGENCE", turn);
                             result = 1;
                             break;
                         }
@@ -358,19 +395,7 @@ int main(int argc, char *argv[])
                         pending--;
                         printf("ACK confirme : pair %d, tour %d\n",
                                source, turn);
-                        if (pending == 0 && spectatorPhase) {
-                            // Le joueur adverse ne recoit le coup qu'apres
-                            // confirmation de tous les spectateurs.
-                            spectatorPhase = 0;
-                            awaiting[0] = 1;
-                            pending = 1;
-                            retries = 0;
-                            sentTime = nowMs();
-                            if (sendUDP(sock, outgoing, &peers[0]) < 0) {
-                                result = 1;
-                                break;
-                            }
-                        } else if (pending == 0) {
+                        if (pending == 0 && !spectatorPhase) {
                             printf("Coup confirme par tous les pairs !\n");
                             if (!finished)
                                 showTurn(player, myPlayer);
@@ -379,18 +404,51 @@ int main(int argc, char *argv[])
                 } else if (sscanf(message, "ERROR %d %c",
                                   &turn, &extra) == 1) {
                     if (pending && turn == pendingTurn && awaiting[source]) {
+                        if (source != 0) {
+                            // Coup refuse par un spectateur : il est ignore.
+                            printf("Coup refuse par un spectateur au tour %d.\n",
+                                   turn);
+                            dropSpectator(sock, peers, active, awaiting,
+                                          &pending, source, turn);
+                            continue;
+                        }
                         printf("Coup refuse au tour %d. Partie interrompue.\n",
                                turn);
-                        notifyDivergence(sock, peers, count, turn);
+                        notifyEnd(sock, peers, active, count,
+                                  "DIVERGENCE", turn);
                         result = 1;
                         break;
                     }
                 } else if (sscanf(message, "DIVERGENCE %d %c",
                                   &turn, &extra) == 1) {
                     // Ignore les avis manifestement anciens ou hors partie.
-                    if (turn >= 1 && turn >= moves - 1 &&
+                    // Un joueur n'accepte la fin que de son adversaire :
+                    // un spectateur ne peut pas arreter la partie.
+                    if ((myPlayer == 0 || source == 0) &&
+                        turn >= 1 && turn >= moves - 1 &&
                         turn <= moves + 1) {
                         printf("Divergence signalee au tour %d. Partie interrompue.\n",
+                               turn);
+                        result = 1;
+                        break;
+                    }
+                } else if (sscanf(message, "ABANDON %d %c",
+                                  &turn, &extra) == 1) {
+                    // Un joueur ne recoit plus de confirmation : fin de partie.
+                    if ((myPlayer == 0 || source == 0) &&
+                        turn >= 1 && turn >= moves - 1 &&
+                        turn <= moves + 1) {
+                        printf("Un joueur ne repond plus (tour %d). Partie interrompue.\n",
+                               turn);
+                        result = 1;
+                        break;
+                    }
+                } else if (sscanf(message, "EXCLU %d %c",
+                                  &turn, &extra) == 1) {
+                    // Seul un spectateur peut etre exclu.
+                    if (myPlayer == 0 && turn >= 1 &&
+                        turn >= moves - 1 && turn <= moves + 1) {
+                        printf("Vous ne suivez plus la partie (tour %d). Fin du mode spectateur.\n",
                                turn);
                         result = 1;
                         break;
@@ -469,17 +527,25 @@ int main(int argc, char *argv[])
                      moves, myPlayer, x, y);
 
             memset(awaiting, 0, sizeof(awaiting));
-            spectatorPhase = count > 1;
+            // Phase spectateurs seulement s'il en reste au moins un actif.
+            spectatorPhase = 0;
+            for (int i = 1; i < count; i++)
+                if (active[i])
+                    spectatorPhase = 1;
             int first = spectatorPhase ? 1 : 0;
             pending = 0;
             for (int i = first; i < count; i++) {
+                if (!active[i])
+                    continue;
                 awaiting[i] = 1;
                 pending++;
-                if (sendUDP(sock, outgoing, &peers[i]) < 0)
+                // Un echec vers un spectateur sera traite par les retransmissions.
+                if (sendUDP(sock, outgoing, &peers[i]) < 0 && i == 0)
                     result = 1;
             }
             if (result) {
-                notifyDivergence(sock, peers, count, moves);
+                printf("Erreur d'envoi. Partie interrompue.\n");
+                notifyEnd(sock, peers, active, count, "ABANDON", moves);
                 break;
             }
 
@@ -499,20 +565,42 @@ int main(int argc, char *argv[])
 
         // Retransmission uniquement vers les pairs sans ACK.
         if (pending && nowMs() - sentTime >= RETRY_MS) {
-            if (retries >= MAX_RETRIES) {
-                printf("Erreur : confirmation manquante. Partie interrompue.\n");
-                notifyDivergence(sock, peers, count, pendingTurn);
+            if (retries >= MAX_RETRIES && spectatorPhase) {
+                // Meilleur effort : les spectateurs muets sont ignores,
+                // le coup part ensuite vers l'adversaire.
+                for (int i = 1; i < count; i++)
+                    if (awaiting[i])
+                        dropSpectator(sock, peers, active, awaiting,
+                                      &pending, i, pendingTurn);
+            } else if (retries >= MAX_RETRIES) {
+                // Probleme reseau, pas une divergence : message ABANDON.
+                printf("L'adversaire ne repond plus. Partie interrompue.\n");
+                notifyEnd(sock, peers, active, count, "ABANDON", pendingTurn);
+                result = 1;
+                break;
+            } else {
+                printf("Retransmission : %s\n", outgoing);
+                for (int i = 0; i < count; i++)
+                    if (awaiting[i])
+                        sendUDP(sock, outgoing, &peers[i]);
+
+                retries++;
+                sentTime = nowMs();
+            }
+        }
+
+        // Le joueur adverse ne recoit le coup qu'apres confirmation
+        // de tous les spectateurs actifs (ou leur exclusion).
+        if (spectatorPhase && pending == 0) {
+            spectatorPhase = 0;
+            awaiting[0] = 1;
+            pending = 1;
+            retries = 0;
+            sentTime = nowMs();
+            if (sendUDP(sock, outgoing, &peers[0]) < 0) {
                 result = 1;
                 break;
             }
-
-            printf("Retransmission : %s\n", outgoing);
-            for (int i = 0; i < count; i++)
-                if (awaiting[i])
-                    sendUDP(sock, outgoing, &peers[i]);
-
-            retries++;
-            sentTime = nowMs();
         }
 
         // La derniere confirmation peut aussi etre perdue.
