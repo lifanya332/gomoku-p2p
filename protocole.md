@@ -7,11 +7,18 @@ La partie se joue entre deux pairs symétriques. Chaque pair exécute le même p
 Chaque pair est lancé avec les mêmes paramètres :
 
 ```
-./peer_tcp <port_local> <ip_pair> <port_pair> <joueur>
-./peer_udp <port_local> <ip_pair> <port_pair> <joueur>
+./peer_tcp <port_local> <ip_pair> <port_pair> <joueur> [<ip_spectateur> <port_spectateur> ...]
+./peer_udp <port_local> <ip_pair> <port_pair> <joueur> [<ip_spectateur> <port_spectateur> ...]
 ```
 
-`<joueur>` vaut 1 (pions X) ou 2 (pions O). Le joueur 1 commence.
+`<joueur>` vaut 1 (pions X) ou 2 (pions O). Le joueur 1 commence. Les deux joueurs reçoivent la même liste de spectateurs (au plus 16 en UDP).
+
+Un spectateur est lancé avec `<joueur>` = 0 et les adresses des deux joueurs :
+
+```
+./peer_tcp <port_local> <ip_joueur1> <port_joueur1> 0 <ip_joueur2> <port_joueur2>
+./peer_udp <port_local> <ip_joueur1> <port_joueur1> 0 <ip_joueur2> <port_joueur2>
+```
 
 Chaque pair conserve son propre état local :
 
@@ -27,10 +34,14 @@ Les messages sont du texte ASCII. Les champs sont séparés par un espace, et un
 
 | Message | Sens | Signification |
 |---|---|---|
-| `MOVE <tour> <joueur> <x> <y>` | joueur actif → adversaire | Annonce d'un coup |
-| `ACK <hash>` (TCP) / `ACK <tour> <hash>` (UDP) | adversaire → joueur actif | Coup reçu, vérifié et appliqué ; `<hash>` est le hachage du plateau de l'adversaire après le coup |
-| `ERROR` (TCP) / `ERROR <tour>` (UDP) | adversaire → joueur actif | Coup refusé |
-| `DIVERGENCE <tour>` (UDP uniquement) | joueur actif → adversaire | Le hachage reçu ne correspond pas : la partie est interrompue des deux côtés |
+| `MOVE <tour> <joueur> <x> <y>` | joueur actif → spectateurs, puis adversaire | Annonce d'un coup |
+| `ACK <hash>` (TCP) / `ACK <tour> <hash>` (UDP) | adversaire ou spectateur → joueur actif | Coup reçu, vérifié et appliqué ; `<hash>` est le hachage du plateau du récepteur après le coup |
+| `ERROR` (TCP) / `ERROR <tour>` (UDP) | adversaire ou spectateur → joueur actif | Coup refusé |
+| `DIVERGENCE <tour>` | joueur → adversaire (UDP) et spectateurs (TCP et UDP) | Le plateau de l'adversaire diffère : la partie est interrompue partout |
+| `ABANDON <tour>` | joueur → adversaire (UDP) et spectateurs (TCP et UDP) | L'adversaire ne répond plus (problème réseau, pas une divergence) : la partie est interrompue |
+| `EXCLU <tour>` | joueur → spectateur | Le spectateur ne suit plus la partie (absent, refus ou plateau différent) : il s'arrête, la partie continue |
+
+En TCP, `DIVERGENCE`, `ABANDON` et `EXCLU` se terminent aussi par `\n` et sont envoyés sur une connexion dédiée, sans réponse attendue.
 
 Les champs de `MOVE` :
 
@@ -58,9 +69,9 @@ Pourquoi `ACK` et `ERROR` contiennent le numéro de tour en UDP mais pas en TCP 
 
 Un coup n'est appliqué que si toutes les conditions suivantes sont respectées :
 
-1. **Origine** : en TCP, l'adresse IP de la connexion acceptée est celle de l'adversaire ; en UDP, l'adresse IP et le port source sont ceux de l'adversaire. Sinon le message est ignoré (TCP : connexion fermée).
+1. **Origine** : en TCP, l'adresse IP de la connexion acceptée est celle de l'adversaire ; en UDP, l'adresse IP et le port source sont ceux de l'adversaire. Pour un spectateur, l'origine est le joueur dont c'est le tour. Sinon le message est ignoré (TCP : connexion fermée).
 2. **Format exact** : exactement quatre entiers après `MOVE`, sans caractère supplémentaire.
-3. **Ordre** : `<tour>` = `moves + 1` (le coup attendu, ni ancien ni futur).
+3. **Ordre** : `<tour>` = `moves + 1` (le coup attendu). En UDP, un coup ancien ou futur est ignoré sans réponse (voir section 5) ; en TCP, il est refusé.
 4. **Tour de jeu** : `<joueur>` est bien le joueur dont c'est le tour, et ce n'est pas le pair local.
 5. **Case** : `<x>` et `<y>` sont entre 0 et 14, et la case est vide sur le plateau local.
 
@@ -72,7 +83,7 @@ Le joueur qui a envoyé le coup vérifie à son tour la réponse :
 
 1. **Format exact** : `ACK <hash>` (TCP) ou `ACK <tour> <hash>` (UDP), sans caractère supplémentaire. En TCP, toute autre réponse (`ERROR` compris) interrompt la partie.
 2. **Tour** (UDP) : `<tour>` est celui du coup en attente. Un `ACK` d'un autre tour est ignoré.
-3. **Hachage** : `<hash>` est identique au hachage de son propre plateau, calculé avec son coup appliqué. Si c'est le cas, le coup est confirmé et les deux plateaux sont identiques. Sinon, une divergence est détectée et la partie est interrompue (en UDP, l'adversaire est prévenu par `DIVERGENCE <tour>`).
+3. **Hachage** : `<hash>` est identique au hachage de son propre plateau, calculé avec son coup appliqué. Si c'est le cas, le coup est confirmé et les deux plateaux sont identiques. Sinon, une divergence est détectée et la partie est interrompue (en UDP, l'adversaire est prévenu par `DIVERGENCE <tour>`). Si le hachage différent vient d'un spectateur, seul ce spectateur est exclu (section 6).
 
 ## 4. Déroulement d'un tour en TCP
 
@@ -95,9 +106,9 @@ Exemple : le joueur 1 (A) joue le 3ᵉ coup de la partie, sur la case (7, 8).
 Cas d'erreur :
 
 - **Connexion impossible au premier coup** (adversaire pas encore lancé) : A affiche un message et peut ressaisir son coup. Rien n'a été envoyé, donc les plateaux restent identiques.
-- **Connexion impossible après le début de la partie** : l'adversaire a quitté le jeu (fin de partie ou divergence détectée de son côté). Le pair affiche « L'adversaire ne répond plus » et interrompt la partie.
+- **Connexion impossible après le début de la partie** : l'adversaire a quitté le jeu (fin de partie ou divergence détectée de son côté). Le pair affiche « L'adversaire ne répond plus », envoie `ABANDON <tour>` aux spectateurs et interrompt la partie.
 - **`ERROR`, ou pas de réponse après l'envoi** : A ne peut pas savoir avec certitude si B a appliqué le coup. Continuer pourrait faire diverger les plateaux, donc la partie est interrompue avec un message clair.
-- **Hachage différent** : B a appliqué le coup, mais son plateau n'est pas identique à celui de A. A affiche « Divergence détectée » et interrompt la partie. B s'en aperçoit à son coup suivant, car la connexion vers A est alors impossible.
+- **Hachage différent** : B a appliqué le coup, mais son plateau n'est pas identique à celui de A. A affiche « Divergence détectée », envoie `DIVERGENCE <tour>` aux spectateurs et interrompt la partie. B s'en aperçoit à son coup suivant, car la connexion vers A est alors impossible.
 - **Message invalide reçu par B** : B répond `ERROR`, ferme la connexion et attend à nouveau. Son plateau n'est pas modifié.
 
 ## 5. Déroulement d'un tour en UDP
@@ -127,16 +138,41 @@ Exemple avec perte de l'`ACK` :
 
 Règles de fiabilité :
 
-- **Retransmission** : sans `ACK <tour>` après 2 s, A renvoie le même `MOVE`. Après 5 retransmissions sans réponse, la partie est interrompue.
-- **Doublon** : si B reçoit à nouveau le dernier coup qu'il a appliqué (son `ACK` s'est perdu), il ne l'applique pas une deuxième fois et renvoie `ACK <tour> <hash>` avec le hachage mémorisé au moment où le coup a été appliqué. S'il recalculait le hachage, un coup joué entre-temps par B le modifierait et provoquerait une fausse divergence.
-- **ACK implicite** : si A reçoit le coup suivant de B, cela prouve que B a reçu le coup de A, même si l'`ACK` s'est perdu. Ce coup ne transporte pas de hachage : la comparaison des plateaux se fait alors au tour suivant, lorsque l'`ACK` de A arrive chez B.
-- **Hachage différent** : l'`ACK <tour> <hash>` du coup en attente contient un hachage différent de celui de A. A affiche « Divergence détectée », envoie `DIVERGENCE <tour>` à B et interrompt la partie. À la réception de `DIVERGENCE`, B interrompt aussi la partie. Si ce message se perd, B s'arrête plus tard, faute de confirmation après ses retransmissions.
-- **Message ancien** : un `MOVE` dont le tour est déjà passé (arrivé en retard ou dans le désordre) est ignoré, sans réponse.
+- **Retransmission** : sans `ACK <tour>` après 2 s, A renvoie le même `MOVE`, uniquement aux pairs qui n'ont pas encore confirmé. Après 5 retransmissions sans réponse de l'adversaire, A affiche « L'adversaire ne répond plus », envoie `ABANDON <tour>` à tous les pairs actifs et interrompt la partie. Ce n'est pas une divergence, mais un problème réseau : d'où un message distinct de `DIVERGENCE`.
+- **Doublon** : si B reçoit à nouveau un coup qu'il a déjà appliqué (son `ACK` s'est perdu), il ne l'applique pas une deuxième fois et renvoie `ACK <tour> <hash>` avec le hachage mémorisé au moment où ce coup a été appliqué. Chaque pair garde l'historique des coups (joueur, case, hachage) pour répondre au doublon de n'importe quel tour. S'il recalculait le hachage, un coup joué entre-temps par B le modifierait et provoquerait une fausse divergence.
+- **Hachage différent** : l'`ACK <tour> <hash>` de l'adversaire contient un hachage différent de celui de A. A affiche « Divergence détectée », envoie `DIVERGENCE <tour>` à tous les pairs actifs et interrompt la partie. À la réception de `DIVERGENCE`, B interrompt aussi la partie. Si ce message se perd, B s'arrête plus tard, faute de confirmation après ses retransmissions.
+- **Message ancien ou futur** : un `MOVE` dont le tour est déjà passé et qui n'est pas un doublon est ignoré, sans réponse. Un `MOVE` d'un tour futur (arrivé trop tôt) est aussi ignoré : la retransmission le fera revenir au bon moment.
+- **Fin de partie reçue** : `DIVERGENCE <tour>` et `ABANDON <tour>` ne sont acceptés que s'ils viennent de l'adversaire (un spectateur ne peut pas arrêter la partie) et si `<tour>` est proche du tour courant (`moves - 1` à `moves + 1`), pour ignorer un vieux message arrivé en retard.
 - **`ACK` ou `ERROR` d'un autre tour** : ignoré, pour qu'une vieille réponse ne soit pas prise pour la réponse au coup en cours.
-- **`ERROR <tour>` du coup en attente** : B a reçu le coup et l'a refusé, donc les deux plateaux ne sont plus identiques. A affiche « Divergence détectée » et interrompt la partie.
+- **`ERROR <tour>` du coup en attente** : B a reçu le coup et l'a refusé, donc les deux plateaux ne sont plus identiques. A affiche « Coup refusé », envoie `DIVERGENCE <tour>` et interrompt la partie.
 - **Attente finale** : après le dernier coup, chaque pair reste encore 15 s à l'écoute, pour renvoyer un `ACK` si l'adversaire retransmet le dernier coup.
 
-## 6. Fin de partie
+## 6. Spectateurs
+
+Un spectateur reçoit tous les coups des deux joueurs et les vérifie comme un adversaire (section 3), mais n'en joue aucun. Il garde son propre plateau et affiche la partie.
+
+### Ordre d'envoi
+
+Le joueur actif envoie son coup **d'abord aux spectateurs, puis à l'adversaire**. Ainsi, l'adversaire ne peut pas jouer le coup suivant avant que les spectateurs aient reçu celui-ci, et les spectateurs reçoivent les coups dans l'ordre.
+
+- **TCP** : le joueur ouvre une connexion vers chaque spectateur, envoie `MOVE` et attend `ACK <hash>` (délai maximal de 5 s), puis envoie le coup à l'adversaire.
+- **UDP** : le joueur envoie `MOVE` à tous les spectateurs et attend un `ACK <tour> <hash>` de chacun (avec retransmission). Quand tous ont confirmé, ou ont été exclus, il envoie le coup à l'adversaire.
+
+### Meilleur effort
+
+La partie se joue entre les deux joueurs : un spectateur ne doit jamais pouvoir l'arrêter. Un spectateur qui ne suit plus est donc **exclu**, et la partie continue :
+
+| Situation | Réaction du joueur |
+|---|---|
+| Spectateur absent (TCP : connexion impossible ou pas de réponse en 5 s ; UDP : pas d'`ACK` après 5 retransmissions) | Exclu, la partie continue |
+| `ERROR` reçu d'un spectateur | Exclu, la partie continue |
+| Hachage du spectateur différent | Exclu, la partie continue (les deux joueurs restent cohérents entre eux) |
+
+À l'exclusion, le joueur envoie `EXCLU <tour>` au spectateur : s'il est encore lancé, il affiche « Vous ne suivez plus la partie » et s'arrête, au lieu d'attendre des coups qui ne viendront plus. Le joueur ne lui envoie plus rien. Chaque joueur tient sa propre liste de spectateurs actifs.
+
+Si la partie est interrompue (divergence ou adversaire qui ne répond plus), les spectateurs encore actifs reçoivent `DIVERGENCE <tour>` ou `ABANDON <tour>` et s'arrêtent aussi. En TCP, un spectateur accepte ces messages de contrôle venant de l'un ou l'autre joueur ; un `MOVE`, seulement du joueur dont c'est le tour.
+
+## 7. Fin de partie
 
 Chaque pair détecte lui-même la fin de la partie sur son plateau local, avec les mêmes règles :
 
@@ -144,9 +180,13 @@ Chaque pair détecte lui-même la fin de la partie sur son plateau local, avec l
 - **Match nul** : les 225 cases sont occupées ;
 - **Interruption** : erreur de communication, absence de confirmation, divergence détectée, ou adversaire qui ne répond plus (TCP : connexion impossible après le début de la partie).
 
-Aucun message « fin de partie » n'est échangé pour une victoire ou un match nul. Comme les deux plateaux sont identiques, les deux pairs arrivent à la même conclusion. Le seul message lié à l'arrêt est `DIVERGENCE <tour>` en UDP, pour prévenir l'adversaire qu'une divergence a été détectée.
+Aucun message « fin de partie » n'est échangé pour une victoire ou un match nul. Comme les plateaux sont identiques, tous les pairs (spectateurs compris) arrivent à la même conclusion. Les seuls messages liés à un arrêt sont :
 
-## 7. Maintien de la cohérence des états locaux
+- `DIVERGENCE <tour>` : une divergence a été détectée (UDP : adversaire et spectateurs ; TCP : spectateurs) ;
+- `ABANDON <tour>` : l'adversaire ne répond plus (UDP : adversaire et spectateurs ; TCP : spectateurs) ;
+- `EXCLU <tour>` : un spectateur est retiré de la partie, qui continue.
+
+## 8. Maintien de la cohérence des états locaux
 
 ### Principe
 
@@ -162,7 +202,7 @@ La cohérence repose sur deux niveaux :
 | Garantie | Mécanisme |
 |---|---|
 | Uniquement des coups légitimes | Les cinq vérifications (origine, format, tour, joueur, case). Un coup refusé ne modifie pas le plateau. |
-| Même ordre | Numéro de tour : seul le coup `moves + 1` est accepté. Un coup futur est refusé, un coup ancien est ignoré. |
+| Même ordre | Numéro de tour : seul le coup `moves + 1` est accepté. Un coup ancien ou futur n'est pas appliqué. Les spectateurs reçoivent chaque coup avant l'adversaire. |
 | Une seule application | Détection des doublons (UDP) : un coup retransmis déjà appliqué provoque seulement un nouvel `ACK`. |
 | Aucun coup perdu | TCP garantit la livraison et l'`ACK` confirme l'application. En UDP : `ACK <tour>` et retransmission toutes les 2 s. |
 | Un seul écrivain à la fois | Alternance des tours : seul le joueur actif envoie un coup, et le clavier n'est lu que pendant son tour. |
@@ -184,8 +224,8 @@ Limites de cette détection :
 
 - Seul l'émetteur du coup compare les hachages. En UDP, il prévient l'adversaire avec `DIVERGENCE <tour>` ; en TCP, l'adversaire s'en aperçoit à son coup suivant, car la connexion devient impossible.
 - Le hachage détecte les divergences accidentelles, mais il n'est pas authentifié : n'importe qui peut calculer le hachage d'un plateau, et donc forger un `ACK` avec un hachage correct. Il assure la cohérence, pas l'authenticité.
+- Un spectateur dont le plateau diverge est exclu sans arrêter la partie : la cohérence qui compte est celle des deux joueurs.
 
-## 8. Extensions prévues
+## 9. Extensions prévues
 
-- **Plusieurs pairs / spectateurs** : diffuser chaque `MOVE` confirmé aux spectateurs, qui reçoivent les coups mais n'en envoient pas.
 - **Authentification des messages (optionnelle)** : ajouter à chaque message une signature HMAC calculée avec un secret partagé par les deux joueurs, pour empêcher la falsification des coups et des `ACK`.
