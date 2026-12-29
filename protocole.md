@@ -37,7 +37,7 @@ Les messages sont du texte ASCII. Les champs sont séparés par un espace, et un
 | `MOVE <tour> <joueur> <x> <y>` | joueur actif → spectateurs, puis adversaire | Annonce d'un coup |
 | `ACK <hash>` (TCP) / `ACK <tour> <hash>` (UDP) | adversaire ou spectateur → joueur actif | Coup reçu, vérifié et appliqué ; `<hash>` est le hachage du plateau du récepteur après le coup |
 | `ERROR` (TCP) / `ERROR <tour>` (UDP) | adversaire ou spectateur → joueur actif | Coup refusé |
-| `DIVERGENCE <tour>` | joueur → adversaire (UDP) et spectateurs (TCP et UDP) | Le plateau de l'adversaire diffère : la partie est interrompue partout |
+| `DIVERGENCE <tour>` | joueur → adversaire (UDP) et spectateurs (TCP et UDP) | Le plateau de l'adversaire diffère ou il a refusé le coup : la partie est interrompue partout |
 | `ABANDON <tour>` | joueur → adversaire (UDP) et spectateurs (TCP et UDP) | L'adversaire ne répond plus (problème réseau, pas une divergence) : la partie est interrompue |
 | `EXCLU <tour>` | joueur → spectateur | Le spectateur ne suit plus la partie (absent, refus ou plateau différent) : il s'arrête, la partie continue |
 
@@ -83,7 +83,7 @@ Le joueur qui a envoyé le coup vérifie à son tour la réponse :
 
 1. **Format exact** : `ACK <hash>` (TCP) ou `ACK <tour> <hash>` (UDP), sans caractère supplémentaire. En TCP, toute autre réponse (`ERROR` compris) interrompt la partie.
 2. **Tour** (UDP) : `<tour>` est celui du coup en attente. Un `ACK` d'un autre tour est ignoré.
-3. **Hachage** : `<hash>` est identique au hachage de son propre plateau, calculé avec son coup appliqué. Si c'est le cas, le coup est confirmé et les deux plateaux sont identiques. Sinon, une divergence est détectée et la partie est interrompue (en UDP, l'adversaire est prévenu par `DIVERGENCE <tour>`). Si le hachage différent vient d'un spectateur, seul ce spectateur est exclu (section 6).
+3. **Hachage** : `<hash>` est identique au hachage de son propre plateau, calculé avec son coup appliqué. Si c'est le cas, le coup est confirmé et les deux plateaux sont très probablement identiques (une collision de hachage reste possible, mais très improbable). Sinon, une divergence est détectée et la partie est interrompue (en UDP, l'adversaire est prévenu par `DIVERGENCE <tour>`). Si le hachage différent vient d'un spectateur, seul ce spectateur est exclu (section 6).
 
 ## 4. Déroulement d'un tour en TCP
 
@@ -144,7 +144,7 @@ Règles de fiabilité :
 - **Message ancien ou futur** : un `MOVE` dont le tour est déjà passé et qui n'est pas un doublon est ignoré, sans réponse. Un `MOVE` d'un tour futur (arrivé trop tôt) est aussi ignoré : la retransmission le fera revenir au bon moment.
 - **Fin de partie reçue** : `DIVERGENCE <tour>` et `ABANDON <tour>` ne sont acceptés que s'ils viennent de l'adversaire (un spectateur ne peut pas arrêter la partie) et si `<tour>` est proche du tour courant (`moves - 1` à `moves + 1`), pour ignorer un vieux message arrivé en retard.
 - **`ACK` ou `ERROR` d'un autre tour** : ignoré, pour qu'une vieille réponse ne soit pas prise pour la réponse au coup en cours.
-- **`ERROR <tour>` du coup en attente** : B a reçu le coup et l'a refusé, donc les deux plateaux ne sont plus identiques. A affiche « Coup refusé », envoie `DIVERGENCE <tour>` et interrompt la partie.
+- **`ERROR <tour>` du coup en attente** : B a reçu le coup et l'a refusé. A a déjà appliqué ce coup sur son plateau : la cohérence n'est donc plus garantie. A affiche « Coup refusé », envoie `DIVERGENCE <tour>` et interrompt la partie par précaution.
 - **Attente finale** : après le dernier coup, chaque pair reste encore 15 s à l'écoute, pour renvoyer un `ACK` si l'adversaire retransmet le dernier coup.
 
 ## 6. Spectateurs
@@ -216,15 +216,16 @@ Le joueur actif applique son coup sur son plateau **avant** de recevoir l'`ACK`.
 
 La règle choisie est : **en cas de doute, la partie est interrompue**, plutôt que de continuer avec des plateaux peut-être différents.
 
-- **`ERROR <tour>` en réponse au coup en attente (UDP)** : l'adversaire a reçu le coup et l'a refusé. C'est la preuve que les plateaux divergent : le pair affiche « Divergence détectée » et arrête la partie.
+- **`ERROR <tour>` en réponse au coup en attente (UDP)** : l'adversaire a refusé le coup. Ce refus peut venir d'une divergence, mais ne la prouve pas à lui seul : il peut aussi venir d'un bug, d'un pair malveillant ou d'un message falsifié. Par précaution, le pair affiche « Coup refusé » et arrête la partie.
 - **`ERROR` ou absence de réponse (TCP), aucune confirmation après 5 retransmissions (UDP)** : la cohérence n'est plus garantie, la partie est interrompue avec un message clair.
-- **Hachage du plateau dans l'`ACK` (TCP et UDP)** : `ERROR` ne révèle une divergence que si un coup tombe sur une case différente entre les deux copies. Le hachage, lui, résume le plateau complet. À chaque coup, l'émetteur compare le hachage reçu à celui de son propre plateau : n'importe quelle différence, même sur une case qui n'est pas jouée, est détectée immédiatement et la partie est interrompue.
+- **Hachage du plateau dans l'`ACK` (TCP et UDP)** : `ERROR` ne révèle une divergence que si un coup tombe sur une case différente entre les deux copies. Le hachage, lui, résume le plateau complet. À chaque coup, l'émetteur compare le hachage reçu à celui de son propre plateau : une différence, même sur une case qui n'est pas jouée, est détectée dès ce coup, sauf collision de hachage (environ 1 chance sur 4 milliards), et la partie est interrompue.
 
 Limites de cette détection :
 
 - Seul l'émetteur du coup compare les hachages. En UDP, il prévient l'adversaire avec `DIVERGENCE <tour>` ; en TCP, l'adversaire s'en aperçoit à son coup suivant, car la connexion devient impossible.
 - Le hachage détecte les divergences accidentelles, mais il n'est pas authentifié : n'importe qui peut calculer le hachage d'un plateau, et donc forger un `ACK` avec un hachage correct. Il assure la cohérence, pas l'authenticité.
 - Un spectateur dont le plateau diverge est exclu sans arrêter la partie : la cohérence qui compte est celle des deux joueurs.
+- Deux hachages différents prouvent que les plateaux sont différents, mais deux hachages identiques ne prouvent pas absolument qu'ils sont identiques : le hachage n'a que 32 bits, donc une collision est possible, même si elle est très improbable.
 
 ## 9. Extensions prévues
 
