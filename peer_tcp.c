@@ -252,6 +252,32 @@ int notifySpectator(const char *ip, int port, const char *move,
     return ok ? 0 : -1;
 }
 
+// Envoi d'un message de controle (EXCLU, ABANDON, DIVERGENCE) a un spectateur
+// Meilleur effort : pas de reponse attendue, un echec est ignore
+void notifyControl(const char *ip, int port, const char *type, int turn)
+{
+    int sock = connectPeer(ip, port);
+    if (sock < 0)
+        return;
+
+    struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s %d\n", type, turn);
+    sendMessage(sock, msg);
+    close(sock);
+}
+
+// Fin de partie : previent les spectateurs encore actifs
+void notifySpectators(int argc, char *argv[], const int active[],
+                      const char *type, int turn)
+{
+    for (int i = 5; i < argc; i += 2)
+        if (active[(i - 5) / 2])
+            notifyControl(argv[i], atoi(argv[i + 1]), type, turn);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc < 5 || (argc - 5) % 2 != 0) {
@@ -306,6 +332,12 @@ int main(int argc, char *argv[])
     int result = 0;
     char message[128];
 
+    // Spectateurs encore actifs : un spectateur ignore ne recoit plus rien
+    int nbSpectators = (argc - 5) / 2;
+    int active[nbSpectators + 1];
+    for (int i = 0; i <= nbSpectators; i++)
+        active[i] = 1;
+
     printf("=== GOMOKU P2P TCP ===\n");
     if (myPlayer == 0)
         printf("Mode spectateur\n");
@@ -345,6 +377,7 @@ int main(int argc, char *argv[])
                 // Partie deja commencee : l'adversaire a quitte (fin ou divergence)
                 if (moves > 0) {
                     printf("L'adversaire ne repond plus. Partie interrompue.\n");
+                    notifySpectators(argc, argv, active, "ABANDON", moves + 1);
                     result = 1;
                     break;
                 }
@@ -373,20 +406,21 @@ int main(int argc, char *argv[])
             printf("Message envoye : %s", message);
 
             // Tous les spectateurs recoivent le coup avant l'adversaire.
-            int spectatorOK = 1;
+            // Meilleur effort : un spectateur en echec est ignore,
+            // la partie continue entre les deux joueurs.
             for (int i = 5; i < argc; i += 2) {
+                int s = (i - 5) / 2;
+                if (!active[s])
+                    continue;
                 if (notifySpectator(argv[i], atoi(argv[i + 1]),
                                     message, expected) < 0) {
-                    printf("Erreur spectateur : %s:%s\n",
+                    printf("Spectateur %s:%s ignore, la partie continue.\n",
                            argv[i], argv[i + 1]);
-                    spectatorOK = 0;
-                    break;
+                    active[s] = 0;
+                    // EXCLU : le spectateur s'arrete au lieu d'attendre
+                    notifyControl(argv[i], atoi(argv[i + 1]),
+                                  "EXCLU", moves + 1);
                 }
-            }
-            if (!spectatorOK) {
-                close(sock);
-                result = 1;
-                break;
             }
 
             unsigned int received;
@@ -399,6 +433,7 @@ int main(int argc, char *argv[])
 
                 printf("Erreur de communication\n");
                 close(sock);
+                notifySpectators(argc, argv, active, "ABANDON", moves + 1);
                 result = 1;
                 break;
             }
@@ -410,6 +445,7 @@ int main(int argc, char *argv[])
             if (received != expected) {
                 printf("Divergence detectee : les plateaux ne sont plus identiques.\n");
                 printf("Partie interrompue.\n");
+                notifySpectators(argc, argv, active, "DIVERGENCE", moves + 1);
                 result = 1;
                 break;
             }
@@ -438,7 +474,16 @@ int main(int argc, char *argv[])
                 (myPlayer == 0 && player == 2) ? argv[5] : peerIP;
             inet_pton(AF_INET, sourceIP, &expected);
 
-            if (from.sin_addr.s_addr != expected.s_addr) {
+            // Spectateur : un message de controle (EXCLU, ABANDON, DIVERGENCE)
+            // peut venir de l'un ou l'autre joueur
+            int fromOther = 0;
+            if (myPlayer == 0) {
+                struct in_addr other;
+                inet_pton(AF_INET, player == 2 ? peerIP : argv[5], &other);
+                fromOther = from.sin_addr.s_addr == other.s_addr;
+            }
+
+            if (from.sin_addr.s_addr != expected.s_addr && !fromOther) {
                 printf("Connexion refusee : %s n'est pas l'adversaire\n",
                        inet_ntoa(from.sin_addr));
                 close(client);
@@ -464,8 +509,35 @@ int main(int argc, char *argv[])
             int sender;
             char extra;
 
+            // Messages de controle recus par un spectateur : fin du suivi
+            if (myPlayer == 0) {
+                if (sscanf(message, "EXCLU %d %c", &turn, &extra) == 1) {
+                    printf("Vous ne suivez plus la partie (tour %d). Fin du mode spectateur.\n",
+                           turn);
+                    close(client);
+                    result = 1;
+                    break;
+                }
+                if (sscanf(message, "ABANDON %d %c", &turn, &extra) == 1) {
+                    printf("Un joueur ne repond plus (tour %d). Partie interrompue.\n",
+                           turn);
+                    close(client);
+                    result = 1;
+                    break;
+                }
+                if (sscanf(message, "DIVERGENCE %d %c", &turn, &extra) == 1) {
+                    printf("Divergence signalee au tour %d. Partie interrompue.\n",
+                           turn);
+                    close(client);
+                    result = 1;
+                    break;
+                }
+            }
+
             // Verification du message
-            if (sscanf(message, "MOVE %d %d %d %d %c",
+            // (un MOVE doit venir du joueur dont c'est le tour)
+            if (from.sin_addr.s_addr != expected.s_addr ||
+                sscanf(message, "MOVE %d %d %d %d %c",
                        &turn, &sender, &x, &y, &extra) != 4 ||
                 turn != moves + 1 ||
                 sender != player ||
